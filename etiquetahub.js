@@ -1039,7 +1039,12 @@ const MK_NAME = { ...Object.fromEntries(Object.entries(require('./marketplaces')
 function safeText(font, text) {
   let out = '';
   for (const ch of String(text ?? '').normalize('NFC')) {
-    try { font.encodeText(ch); out += ch; } catch { out += ch.normalize('NFD').replace(/[̀-ͯ]/g, '') || '?'; }
+    try { font.encodeText(ch); out += ch; } catch {
+      // letras con tilde → sin tilde; símbolos raros (□, emojis, etc.) se quitan para que la etiqueta igual se imprima
+      const base = ch.normalize('NFD').replace(/[̀-ͯ]/g, '');
+      let okc = ''; for (const c2 of base) { try { font.encodeText(c2); okc += c2; } catch { /* se omite */ } }
+      out += okc || ' ';
+    }
   }
   return out.replace(/\s+/g, ' ').trim();
 }
