@@ -1034,6 +1034,7 @@ const MM = 72 / 25.4;
 const PAGE_W = 100 * MM; // 283.46 pt
 const PAGE_H = 150 * MM; // 425.20 pt
 const PAD = 2.5 * MM;
+const PHOTO_W = 24 * MM; // foto del producto en la hoja del detalle (2,4 cm)
 const MK_NAME = { ...Object.fromEntries(Object.entries(require('./marketplaces').CATALOG).map(([k, v]) => [k, v.name.toUpperCase()])), demo: 'DEMO' };
 
 function safeText(font, text) {
@@ -1107,6 +1108,74 @@ async function autoBoxes(bytes, pageCount) {
   } finally { fsp.rm(dir, { recursive: true, force: true }).catch(() => {}); }
 }
 
+// ---------- Foto del producto para la hoja del detalle (impresora térmica) ----------
+// Se baja la foto de la publicación, se pasa a grises con pdftoppm, se le sube el contraste, se enfoca
+// y se trama en blanco y negro (Atkinson: menos puntitos que el tramado normal). Resultado: PNG listo para la hoja.
+const PHOTO_PX = 240;
+const photoCache = new Map();
+function pngGray(w, h, px) {
+  const zlib = require('zlib');
+  const raw = Buffer.alloc((w + 1) * h);
+  for (let y = 0; y < h; y++) { raw[y * (w + 1)] = 0; px.copy(raw, y * (w + 1) + 1, y * w, y * w + w); }
+  const crcT = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crcT[n] = c >>> 0; }
+  const crc = b => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const td = Buffer.concat([Buffer.from(type, 'latin1'), data]); const cr = Buffer.alloc(4); cr.writeUInt32BE(crc(td)); return Buffer.concat([len, td, cr]); };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 0; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+async function getBytes(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { 'user-agent': 'Mozilla/5.0 EtiquetaHub', accept: 'image/jpeg,image/png;q=0.9,*/*;q=0.5' } });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return Buffer.from(await r.arrayBuffer());
+}
+const isJpg = b => b[0] === 0xff && b[1] === 0xd8, isPng = b => b[0] === 0x89 && b[1] === 0x50;
+async function thermalPhoto(url) {
+  if (!url || hasPdftoppm === false) return null;
+  if (photoCache.has(url)) return photoCache.get(url);
+  let out = null;
+  const dir = await fsp.mkdtemp(pathMod.join(os.tmpdir(), 'ehp-'));
+  try {
+    let b = await getBytes(url);
+    if (!isJpg(b) && !isPng(b)) {
+      // Mercado Libre y otros entregan .webp: se pide la misma foto en .jpg
+      const alt = url.replace(/\.webp(\?|$)/i, '.jpg$1');
+      if (alt !== url) b = await getBytes(alt);
+    }
+    if (!isJpg(b) && !isPng(b)) throw new Error('formato no soportado');
+    const doc = await PDFDocument.create();
+    const im = isJpg(b) ? await doc.embedJpg(b) : await doc.embedPng(b);
+    const pg = doc.addPage([im.width, im.height]); pg.drawImage(im, { x: 0, y: 0, width: im.width, height: im.height });
+    const inF = pathMod.join(dir, 'p.pdf'), outF = pathMod.join(dir, 'p');
+    await fsp.writeFile(inF, await doc.save());
+    await run('pdftoppm', ['-gray', '-scale-to', String(PHOTO_PX), '-singlefile', inF, outF]); hasPdftoppm = true;
+    const buf = await fsp.readFile(outF + '.pgm');
+    const hd = buf.slice(0, 64).toString('latin1').match(/^P5\s+(\d+)\s+(\d+)\s+(\d+)\s/); if (!hd) throw new Error('pgm');
+    const w = +hd[1], h = +hd[2], off = hd[0].length, S = PHOTO_PX;
+    // centrada en un cuadrado blanco
+    let g = new Float32Array(S * S).fill(255);
+    const ox = Math.floor((S - w) / 2), oy = Math.floor((S - h) / 2);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (ox + x >= 0 && ox + x < S && oy + y >= 0 && oy + y < S) g[(oy + y) * S + ox + x] = buf[off + y * w + x];
+    // contraste automático
+    const sorted = Float32Array.from(g).sort(), lo = sorted[Math.floor(S * S * 0.02)], hi = sorted[Math.floor(S * S * 0.98)];
+    for (let i = 0; i < S * S; i++) { let v = (g[i] - lo) / ((hi - lo) || 1) * 255; v = Math.max(0, Math.min(255, v)); g[i] = 255 * Math.pow(v / 255, 0.85); }
+    // enfoque
+    const sh = Float32Array.from(g);
+    for (let y = 1; y < S - 1; y++) for (let x = 1; x < S - 1; x++) { const i = y * S + x; sh[i] = Math.max(0, Math.min(255, 5 * g[i] - g[i - 1] - g[i + 1] - g[i - S] - g[i + S])); }
+    g = sh;
+    // tramado Atkinson
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+      const i = y * S + x, o = g[i], n = o < 140 ? 0 : 255, e = (o - n) / 8; g[i] = n;
+      for (const [dx, dy] of [[1, 0], [2, 0], [-1, 1], [0, 1], [1, 1], [0, 2]]) { const xx = x + dx, yy = y + dy; if (xx >= 0 && xx < S && yy < S) g[yy * S + xx] += e; }
+    }
+    const px = Buffer.alloc(S * S); for (let i = 0; i < S * S; i++) px[i] = g[i] < 128 ? 0 : 255;
+    out = pngGray(S, S, px);
+  } catch (e) { if (e.code === 'ENOENT') hasPdftoppm = false; console.warn('[foto etiqueta]', String(url).slice(0, 80), e.message); out = null; }
+  finally { fsp.rm(dir, { recursive: true, force: true }).catch(() => {}); }
+  if (photoCache.size > 400) photoCache.delete(photoCache.keys().next().value);
+  photoCache.set(url, out);
+  return out;
+}
+
 function parseCrop(s) {
   if (!s) return null;
   const [x, y, w, h] = s.split(',').map(Number);
@@ -1118,7 +1187,8 @@ function parseCrop(s) {
 function layoutItems(fonts, items) {
   const qtyW = 26;
   return items.map(it => {
-    const textW = PAGE_W - PAD * 2 - qtyW - (it.missing ? 46 : 0); // espacio para la marca "FALTA"
+    const photoW = it.photo ? PHOTO_W + 6 : 0; // foto del producto a la izquierda del texto
+    const textW = PAGE_W - PAD * 2 - qtyW - photoW - (it.missing ? 46 : 0); // espacio para la marca "FALTA"
     const name = safeText(fonts.bold, it.name || 'Producto');
     const variant = safeText(fonts.reg, require('./marketplaces').prettyVariant(it.variant || ''));
     const sku = safeText(fonts.reg, [it.sku && `SKU ${it.sku}`, it.pub_id && it.pub_id !== it.sku && `ID ${it.pub_id}`].filter(Boolean).join('  ·  '));
@@ -1127,7 +1197,8 @@ function layoutItems(fonts, items) {
       ...(variant ? wrap(fonts.reg, variant, 8.5, textW).map(t => ({ t, f: fonts.reg, s: 8.5 })) : []),
       ...(sku ? wrap(fonts.reg, sku, 7.5, textW).map(t => ({ t, f: fonts.reg, s: 7.5, grey: true })) : []),
     ];
-    return { qty: String(it.qty || 1), missing: Boolean(it.missing), lines, h: lines.reduce((a, l) => a + l.s + 2, 0) + 4 + (it.missing ? 8 : 0) };
+    const textH = lines.reduce((a, l) => a + l.s + 2, 0) + 4;
+    return { qty: String(it.qty || 1), missing: Boolean(it.missing), lines, photo: it.photo || null, h: Math.max(textH, it.photo ? PHOTO_W + 6 : 0) + (it.missing ? 8 : 0) };
   });
 }
 
@@ -1221,12 +1292,19 @@ function drawOrderSheet(page, fonts, blocks, info, part, parts) {
     // cantidad sin recuadro, en negro y grande para que se lea bien al separar
     const qt = b.qty + 'x';
     page.drawText(qt, { x: PAD + 2, y: y - 1, size: 11, font: fonts.bold, color: black });
+    const tx = PAD + 26 + (b.photoImg ? PHOTO_W + 6 : 0);
+    if (b.photoImg) {
+      const py = top - (b.missing ? 4 : 0) - PHOTO_W - 1;
+      page.drawImage(b.photoImg, { x: PAD + 26, y: py, width: PHOTO_W, height: PHOTO_W });
+      page.drawRectangle({ x: PAD + 26, y: py, width: PHOTO_W, height: PHOTO_W, borderColor: black, borderWidth: 0.6 });
+    }
     let first = true;
     for (const l of b.lines) {
       if (!first) y -= l.s + 2;
-      page.drawText(l.t, { x: PAD + 26, y, size: l.s, font: l.f, color: l.grey ? grey : black });
+      page.drawText(l.t, { x: tx, y, size: l.s, font: l.f, color: l.grey ? grey : black });
       first = false;
     }
+    if (b.photoImg) y = Math.min(y, top - (b.missing ? 4 : 0) - PHOTO_W - 1);
     if (b.missing) {
       // Producto que NO manda el fulfillment: recuadro grueso + marca "FALTA"
       y -= 4;
@@ -1248,8 +1326,15 @@ async function stampLabel(originalBytes, info) {
   const out = await PDFDocument.create();
   const fonts = { reg: await out.embedFont(StandardFonts.Helvetica), bold: await out.embedFont(StandardFonts.HelveticaBold) };
   info.units = info.items.reduce((a, i) => a + Number(i.qty || 1), 0);
-
-  const blocks = layoutItems(fonts, info.items);
+  // fotos de las publicaciones (si no se puede bajar alguna, ese producto sale sin foto)
+  if (mode !== 'strip') {
+    await Promise.all(info.items.map(async it => {
+      if (!it.thumb) return;
+      const png = await thermalPhoto(it.thumb).catch(() => null);
+      if (png) { try { it.photo = await out.embedPng(png); } catch { /* sin foto */ } }
+    }));
+  }
+  const blocks = layoutItems(fonts, info.items).map(b => ({ ...b, photoImg: b.photo }));
   const HEAD = PAD + 14, FOOT = PAD + 12;
   const maxStrip = PAGE_H * 0.42;
   // reparte ítems: los que caben van en la franja, el resto en hoja de continuación
@@ -3633,7 +3718,7 @@ function fetchLabelFile(orderId) {
       blockNo: order.block_no || null,
       shipType: (() => { const m = JSON.parse(order.meta || '{}'); return ({ self_service: 'Flex', cross_docking: 'Colecta', drop_off: 'Agencia', xd_drop_off: 'Agencia' })[m.logistic] || m.carrier || ''; })(),
       ownLabel: require('./marketplaces').CATALOG[order.marketplace]?.label === 'own',
-      items: JSON.parse(order.items).map((it, i) => ({ ...it, missing: missing.has(i) })), seller: seller?.name || '', marketplace: order.marketplace, orderNumber: order.order_number,
+      items: (() => { const its = JSON.parse(order.items); let th = []; try { th = require('./sales').itemThumbs(order, its); } catch { /* sin fotos */ } return its.map((it, i) => ({ ...it, thumb: th[i] || '', missing: missing.has(i) })); })(), seller: seller?.name || '', marketplace: order.marketplace, orderNumber: order.order_number,
       customer: JSON.parse(order.meta || '{}').customer || '',
     });
     fs.writeFileSync(labelPath(order.id), stamped);
