@@ -1144,6 +1144,7 @@ async function thermalPhoto(url) {
       const alt = url.replace(/\.webp(\?|$)/i, '.jpg$1');
       if (alt !== url) b = await getBytes(alt);
     }
+    if (!isJpg(b) && !isPng(b)) b = await getBytes(url + (url.includes('?') ? '&' : '?') + 'fmt=jpg'); // Falabella (y otros): se pide en JPG
     if (!isJpg(b) && !isPng(b)) throw new Error('formato no soportado');
     const doc = await PDFDocument.create();
     const im = isJpg(b) ? await doc.embedJpg(b) : await doc.embedPng(b);
@@ -3922,7 +3923,7 @@ const running = new Set();
 // Falabella / Sodimac en la nube del dueño: las etiquetas "por imprimir" se bajan por adelantado (2 a la vez),
 // así al imprimir salen al instante aunque sean muchas. Bajarla NO la marca como impresa (solo cuando alguien imprime).
 // Las etiquetas por imprimir que se armaron antes de la hoja con foto + códigos se rehacen (una sola vez)
-const LABEL_FMT_AT = Date.parse('2026-12-08T14:20:00Z');
+const LABEL_FMT_AT = Date.parse('2026-12-08T14:28:38Z');
 setTimeout(() => {
   try {
     let n = 0;
