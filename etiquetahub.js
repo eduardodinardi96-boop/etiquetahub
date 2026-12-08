@@ -1175,7 +1175,7 @@ async function thermalPhoto(url) {
   } catch (e) { if (e.code === 'ENOENT') hasPdftoppm = false; console.warn('[foto etiqueta]', String(url).slice(0, 80), e.message); out = null; }
   finally { fsp.rm(dir, { recursive: true, force: true }).catch(() => {}); }
   if (photoCache.size > 400) photoCache.delete(photoCache.keys().next().value);
-  photoCache.set(url, out);
+  if (out) photoCache.set(url, out);
   return out;
 }
 
@@ -1527,7 +1527,7 @@ async function mergePdfs(buffers) {
   return Buffer.from(await out.save());
 }
 
-module.exports = { stampLabel, mergePdfs, PAGE_W, PAGE_H, MM };
+module.exports = { stampLabel, mergePdfs, PAGE_W, PAGE_H, MM, thermalPhoto, getBytes };
 
 };
 
@@ -3828,11 +3828,12 @@ function fetchLabelFile(orderId) {
     }
     const seller = db.prepare('SELECT name FROM sellers WHERE id = ?').get(order.seller_id);
     const missing = new Set(blockedBy(order).map(h => h.index));
+    let thumbs0 = []; try { thumbs0 = await require('./sales').itemThumbsWait(order, JSON.parse(order.items)); } catch { /* sin fotos */ }
     const stamped = await stampLabel(original, {
       blockNo: order.block_no || null,
       shipType: (() => { const m = JSON.parse(order.meta || '{}'); return ({ self_service: 'Flex', cross_docking: 'Colecta', drop_off: 'Agencia', xd_drop_off: 'Agencia' })[m.logistic] || m.carrier || ''; })(),
       ownLabel: require('./marketplaces').CATALOG[order.marketplace]?.label === 'own',
-      items: (() => { const its = JSON.parse(order.items); let th = []; try { th = require('./sales').itemThumbs(order, its); } catch { /* sin fotos */ } return its.map((it, i) => ({ ...it, thumb: th[i] || '', missing: missing.has(i) })); })(), seller: seller?.name || '', marketplace: order.marketplace, orderNumber: order.order_number,
+      items: (() => { const its = JSON.parse(order.items); const th = thumbs0; return its.map((it, i) => ({ ...it, thumb: th[i] || '', missing: missing.has(i) })); })(), seller: seller?.name || '', marketplace: order.marketplace, orderNumber: order.order_number,
       customer: JSON.parse(order.meta || '{}').customer || '',
       ehCode: 'EH' + order.id, // código de barras + QR de la hoja del detalle (para pistolear al separar y revisar)
     });
@@ -3920,6 +3921,17 @@ const touch = id => { try { db.prepare("UPDATE orders SET updated_at=datetime('n
 const running = new Set();
 // Falabella / Sodimac en la nube del dueño: las etiquetas "por imprimir" se bajan por adelantado (2 a la vez),
 // así al imprimir salen al instante aunque sean muchas. Bajarla NO la marca como impresa (solo cuando alguien imprime).
+// Las etiquetas por imprimir que se armaron antes de la hoja con foto + códigos se rehacen (una sola vez)
+const LABEL_FMT_AT = Date.parse('2026-12-08T14:20:00Z');
+setTimeout(() => {
+  try {
+    let n = 0;
+    for (const r of db.prepare("SELECT id FROM orders WHERE state IN ('ready','blocked') AND label_file IS NOT NULL AND label_file <> ''").all()) {
+      try { if (fs.statSync(labelPath(r.id)).mtimeMs < LABEL_FMT_AT) { db.prepare("UPDATE orders SET label_file=NULL WHERE id=?").run(r.id); n++; } } catch { /* sin archivo */ }
+    }
+    if (n) console.log('[etiquetas] se rehacen con foto y códigos:', n);
+  } catch (e) { console.warn('[etiquetas] rehacer:', e.message); }
+}, 20e3);
 const prefetchBusy = new Set(), prefetchFail = new Map(); // conexión en curso · pedido -> último fallo
 function prefetchFa(row) {
   if (!row || !['fa', 'so'].includes(row.marketplace) || prefetchBusy.has(row.id)) return;
@@ -4530,7 +4542,17 @@ function itemThumbs(o, items) {
     return t.url || '';
   });
 }
-module.exports = { todayList, refresh, refreshRecent, feed, summary, products, productsXlsx, start, today, itemThumbs };
+// igual que itemThumbs, pero si alguna foto aún no se conoce la busca al tiro (máx. ~7 s) antes de armar la hoja del detalle
+async function itemThumbsWait(o, items, ms = 7000) {
+  let th = itemThumbs(o, items);
+  const keyOf = it => o.marketplace === 'fa' ? it.sku : it.pub_id;
+  const wanted = items.map((it, i) => !th[i] && keyOf(it) && ['ml', 'fa', 'sh', 'pa'].includes(o.marketplace) ? { marketplace: o.marketplace, seller_id: o.seller_id, key: String(keyOf(it)) } : null).filter(Boolean);
+  if (!wanted.length) return th;
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (!thumbBusy) { await Promise.race([fillThumbs(wanted).catch(() => {}), new Promise(r => setTimeout(r, Math.max(500, end - Date.now())))]); break; } await new Promise(r => setTimeout(r, 400)); }
+  return itemThumbs(o, items);
+}
+module.exports = { todayList, refresh, refreshRecent, feed, summary, products, productsXlsx, start, today, itemThumbs, itemThumbsWait };
 
 };
 
@@ -7894,6 +7916,13 @@ async function route(req, res) {
     }
     // consulta directa a la API de Mercado Libre (solo lectura, administrador) para diagnosticar
     // conexiones de un marketplace en TODAS las empresas, con su último error y los eventos recientes (sin claves)
+    if (p === '/api/admin/debug/photo' && m === 'GET') {
+      const u = url.searchParams.get('url') || ''; const t0 = Date.now(); const lab = require('./label');
+      let bytes = null, err = null, png = null;
+      try { const b = await lab.getBytes(u); bytes = [b.length, b[0], b[1]]; } catch (e) { err = 'bajar: ' + e.message; }
+      try { png = await lab.thermalPhoto(u); } catch (e) { err = (err ? err + ' · ' : '') + 'foto: ' + e.message; }
+      return ok(res, { bytes, png: png ? png.length : null, err, ms: Date.now() - t0 });
+    }
     if (p === '/api/admin/debug/conns' && m === 'GET') {
       const mk = String(url.searchParams.get('mk') || 'wm');
       const list = db.prepare(`SELECT c.id, c.seller_id, se.name seller, se.space_id, c.account_label, c.last_sync_at, c.last_error, c.created_at FROM connections c JOIN sellers se ON se.id=c.seller_id WHERE c.marketplace=? ORDER BY c.id DESC`).all(mk);
