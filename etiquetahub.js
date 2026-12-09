@@ -4020,7 +4020,23 @@ async function retryUnblocked(sellerId) {
 }
 
 let timer = null;
+// Limpieza del disco: borra los PDF de etiquetas que ya no se necesitan (enviadas o canceladas hace más de 4 días)
+function pruneLabels() {
+  try {
+    const dir = path.join(cfg.dataDir, 'labels');
+    const keep = new Set(db.prepare("SELECT id FROM orders WHERE state NOT IN ('shipped','cancelled') OR printed_at >= datetime('now','-4 day') OR created_at >= datetime('now','-5 day')").all().map(r => r.id + '.pdf'));
+    let n = 0, bytes = 0;
+    for (const f of fs.readdirSync(dir)) {
+      if (keep.has(f)) continue;
+      try { const p = path.join(dir, f); bytes += fs.statSync(p).size; fs.unlinkSync(p); n++; } catch { /* sigue */ }
+    }
+    console.log(`[limpieza] etiquetas viejas borradas: ${n} (${Math.round(bytes / 1e6)} MB)`);
+  } catch (e) { console.warn('[limpieza]', e.message); }
+  // archivos temporales que hayan quedado (fotos de la hoja del detalle)
+  try { const os = require('os'); for (const f of fs.readdirSync(os.tmpdir())) if (/^ehp-/.test(f)) fs.rmSync(path.join(os.tmpdir(), f), { recursive: true, force: true }); } catch { /* sin temporales */ }
+}
 function start() {
+  pruneLabels(); setInterval(pruneLabels, 6 * 3600e3);
   // Tras un reinicio los PDF guardados se pierden: se vuelven a descargar solo cuando alguien imprima
   for (const o of db.prepare("SELECT id FROM orders WHERE label_file IS NOT NULL").all()) {
     if (!fs.existsSync(labelPath(o.id))) db.prepare('UPDATE orders SET label_file=NULL WHERE id=?').run(o.id);
@@ -7931,6 +7947,12 @@ async function route(req, res) {
     }
     // consulta directa a la API de Mercado Libre (solo lectura, administrador) para diagnosticar
     // conexiones de un marketplace en TODAS las empresas, con su último error y los eventos recientes (sin claves)
+    if (p === '/api/admin/debug/disk' && m === 'GET') {
+      const fsx = require('fs'), px = require('path'), size = d => { let s = 0, n = 0; try { for (const f of fsx.readdirSync(d)) { const q = px.join(d, f); const st = fsx.statSync(q); if (st.isDirectory()) { const r = size(q); s += r.s; n += r.n; } else { s += st.size; n++; } } } catch {} return { s, n }; };
+      const out = {}; for (const f of fsx.readdirSync(cfg.dataDir)) { const q = px.join(cfg.dataDir, f); const st = fsx.statSync(q); const r = st.isDirectory() ? size(q) : { s: st.size, n: 1 }; out[f] = { mb: Math.round(r.s / 1e5) / 10, files: r.n }; }
+      let free = null; try { const sf = fsx.statfsSync(cfg.dataDir); free = { freeMb: Math.round(sf.bavail * sf.bsize / 1e6), totalMb: Math.round(sf.blocks * sf.bsize / 1e6) }; } catch {}
+      return ok(res, { out, free });
+    }
     if (p === '/api/admin/debug/photo' && m === 'GET') {
       const u = url.searchParams.get('url') || ''; const t0 = Date.now(); const lab = require('./label');
       let bytes = null, err = null, png = null;
