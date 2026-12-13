@@ -3854,6 +3854,7 @@ function fetchLabelFile(orderId) {
       ehCode: 'EH' + order.id, // código de barras + QR de la hoja del detalle (para pistolear al separar y revisar)
     });
     fs.writeFileSync(labelPath(order.id), stamped);
+    try { const n = order.marketplace === 'ml' ? 1 : (await require('pdf-lib').PDFDocument.load(original, { ignoreEncryption: true })).getPageCount(); fs.writeFileSync(labelPath(order.id).replace(/\.pdf$/, '.lp'), String(n || 1)); } catch { /* sin dato: se asume 1 hoja */ }
     db.prepare(`UPDATE orders SET label_file=?, label_at=COALESCE(label_at, datetime('now')), error=NULL WHERE id=?`).run(`${order.id}.pdf`, order.id);
     return labelPath(order.id);
   })().finally(() => fetching.delete(orderId));
@@ -4039,7 +4040,7 @@ let timer = null;
 function pruneLabels() {
   try {
     const dir = path.join(cfg.dataDir, 'labels');
-    const keep = new Set(db.prepare("SELECT id FROM orders WHERE state NOT IN ('shipped','cancelled') OR printed_at >= datetime('now','-4 day') OR created_at >= datetime('now','-5 day')").all().map(r => r.id + '.pdf'));
+    const keep = new Set(db.prepare("SELECT id FROM orders WHERE state NOT IN ('shipped','cancelled') OR printed_at >= datetime('now','-4 day') OR created_at >= datetime('now','-5 day')").all().flatMap(r => [r.id + '.pdf', r.id + '.lp']));
     let n = 0, bytes = 0;
     for (const f of fs.readdirSync(dir)) {
       if (keep.has(f)) continue;
@@ -7359,7 +7360,7 @@ async function route(req, res) {
       // + todos los de centro de envío de ML que se entregan hoy (o antes) y la agencia aún no escanea: para ver sus etiquetas en PDF
       const agToday = v => v.ship_type !== 'Full' && !v.out && ['ready', 'printed'].includes(v.state) && !v.mk_cancelled && !v.returned && dDay(v) && dDay(v) <= todayCl;
       const late = rows.map(o => orderView(o, user)).filter(v => v.late || (v.dl && new Date(v.dl).getTime() < now) || agToday(v) || (v.scan?.rev && v.marketplace === 'ml' && v.ship_type === 'Agencia' && !v.out && !['shipped', 'cancelled'].includes(v.state) && !v.mk_cancelled));
-      return ok(res, { orders: late, sellers });
+      return ok(res, { orders: late.map(v => ({ ...v, items: [], blocked_skus: [], missing_idx: [] })), sellers }); // la agencia no ve el detalle (productos) de los pedidos
     }
     return ok(res, { orders: rows.map(o => orderView(o, user)), sellers });
   }
@@ -7473,7 +7474,17 @@ async function route(req, res) {
     // los pedidos con varios productos van al final
     const prodKey = o => { try { const it = JSON.parse(o.items || '[]'); if (it.length !== 1) return null; return `${it[0].name || ''} | ${it[0].variant || ''}`.toLowerCase(); } catch { return null; } };
     allowed.sort((a, b) => (prodKey(a) === null) - (prodKey(b) === null) || String(prodKey(a) || '').localeCompare(String(prodKey(b) || ''), 'es', { numeric: true }) || sellerName(a.seller_id).localeCompare(sellerName(b.seller_id)) || a.marketplace.localeCompare(b.marketplace) || a.id - b.id);
-    const pdf = await mergePdfs(allowed.map(o => fs.readFileSync(sync.labelPath(o.id))));
+    const pdf = isAg ? await (async () => {
+      // la agencia solo ve la etiqueta de envío (nombre, empresa, marketplace), NO la hoja del detalle del pedido
+      const { PDFDocument: PD } = require('pdf-lib'); const out = await PD.create();
+      for (const o of allowed) {
+        const d = await PD.load(fs.readFileSync(sync.labelPath(o.id)), { ignoreEncryption: true });
+        let n = 1; try { n = Math.max(1, parseInt(fs.readFileSync(sync.labelPath(o.id).replace(/\.pdf$/, '.lp'), 'utf8'), 10) || 1); } catch { /* 1 hoja */ }
+        const idx = d.getPageIndices().slice(0, Math.min(n, Math.max(1, d.getPageCount() - 1)));
+        (await out.copyPages(d, idx)).forEach(p => out.addPage(p));
+      }
+      return Buffer.from(await out.save());
+    })() : await mergePdfs(allowed.map(o => fs.readFileSync(sync.labelPath(o.id))));
     if (mark) {
       const st = db.prepare("UPDATE orders SET state='printed', printed_at=datetime('now'), printed_by=? WHERE id=?");
       const who = printedByLabel(user);
