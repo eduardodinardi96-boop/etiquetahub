@@ -8262,6 +8262,27 @@ async function route(req, res) {
       try { png = await lab.thermalPhoto(u); } catch (e) { err = (err ? err + ' · ' : '') + 'foto: ' + e.message; }
       return ok(res, { bytes, png: png ? png.length : null, err, ms: Date.now() - t0 });
     }
+    if (p === '/api/admin/debug/fixbatch' && (m === 'GET' || m === 'POST')) {
+      // repara tandas gigantes (etiquetas acumuladas por error): deshace la entrega, quita los "separado por tanda" que generó y le reconoce el pistoleo a quien sí lo hizo
+      const min = Number(url.searchParams.get('min')) || 60, apply = m === 'POST', out = [];
+      for (const b of db.prepare('SELECT b.*, (SELECT COUNT(*) FROM g_batch_item i WHERE i.batch_id=b.id) n FROM g_batch b WHERE b.sbx=0').all().filter(x => x.n > min)) {
+        const ids = db.prepare('SELECT order_id FROM g_batch_item WHERE batch_id=?').all(b.id).map(r => r.order_id), since = b.closed_at || b.at;
+        const auto = [], found = [];
+        for (const id of ids) {
+          if (b.to_user) for (const r of db.prepare("SELECT id FROM scan_log WHERE order_id=? AND step='sep' AND user_id=? AND note='por tanda' AND at >= ?").all(id, b.to_user, since)) auto.push(r.id);
+          if (b.to_user) for (const f of db.prepare("SELECT * FROM g_found WHERE order_id=? AND sbx=0 AND owner_id=? AND at >= ?").all(id, b.to_user, since)) found.push(f);
+        }
+        const fp = found.filter(f => f.status === 'pending'); let credited = 0;
+        if (apply) {
+          for (const id of auto) db.prepare('DELETE FROM scan_log WHERE id=?').run(id);
+          for (const f of fp) { const u = db.prepare('SELECT id, name FROM users WHERE id=?').get(f.finder_id); const has = db.prepare("SELECT 1 FROM scan_log WHERE order_id=? AND step='sep'").get(f.order_id); if (u && !has) { db.prepare("INSERT INTO scan_log (order_id, user_id, user_name, step, at) VALUES (?,?,?,'sep',?)").run(f.order_id, u.id, u.name, f.at); credited++; } db.prepare("UPDATE g_found SET status='void', decided_at=datetime('now') WHERE id=?").run(f.id); }
+          db.prepare('DELETE FROM g_batch_item WHERE batch_id=?').run(b.id); db.prepare('DELETE FROM g_batch WHERE id=?').run(b.id);
+        }
+        const nm = id => db.prepare('SELECT name FROM users WHERE id=?').get(id)?.name || null;
+        out.push({ id: b.id, n: b.n, by: nm(b.by_user), to: nm(b.to_user), closed_at: b.closed_at, autoSep: auto.length, found: found.length, foundPending: fp.length, finders: fp.reduce((a, f) => { const k = nm(f.finder_id); a[k] = (a[k] || 0) + 1; return a; }, {}), credited, applied: apply });
+      }
+      return ok(res, { min, list: out });
+    }
     if (p === '/api/admin/debug/conns' && m === 'GET') {
       const mk = String(url.searchParams.get('mk') || 'wm');
       const list = db.prepare(`SELECT c.id, c.seller_id, se.name seller, se.space_id, c.account_label, c.last_sync_at, c.last_error, c.created_at FROM connections c JOIN sellers se ON se.id=c.seller_id WHERE c.marketplace=? ORDER BY c.id DESC`).all(mk);
@@ -8674,9 +8695,12 @@ function gReturned(user) {
   }).slice(0, 40).map(r => { const o = db.prepare('SELECT order_number, meta, items FROM orders WHERE id=?').get(r.order_id) || {}; let cu = ''; try { cu = JSON.parse(o.meta || '{}').customer || ''; } catch {} return { number: o.order_number, customer: cu, by: r.name, note: r.note, at: scanHour(r.at), items: gItems(o).slice(0, 3).map(i => `${i.qty || 1}x ${i.name}${i.variant ? ' · ' + i.variant : ''}`) }; });
 }
 // ---- tandas: quien revisa pistolea las etiquetas que entrega y elige a quién ----
+const GB_STALE = 20 * 60e3;
 const gBatchOf = (orderId, sbx) => db.prepare('SELECT b.* FROM g_batch_item i JOIN g_batch b ON b.id=i.batch_id WHERE i.order_id=? AND b.sbx=? ORDER BY b.id DESC LIMIT 1').get(orderId, sbx ? 1 : 0);
 function gBatchOpen(user, create) {
   let b = db.prepare('SELECT * FROM g_batch WHERE by_user=? AND closed_at IS NULL ORDER BY id DESC LIMIT 1').get(user.id);
+  // una tanda abierta es solo lo que se pistoleó "en este momento": si pasaron 20 min sin agregar nada, se descarta y se parte de cero
+  if (b) { const last = db.prepare('SELECT MAX(at) t FROM g_batch_item WHERE batch_id=?').get(b.id).t || b.at; if (Date.now() - gUtc(last) > GB_STALE) { db.prepare('DELETE FROM g_batch_item WHERE batch_id=?').run(b.id); db.prepare('DELETE FROM g_batch WHERE id=?').run(b.id); b = null; } }
   if (!b && create) b = db.prepare('SELECT * FROM g_batch WHERE id=?').get(Number(db.prepare('INSERT INTO g_batch (by_user, sbx) VALUES (?,?)').run(user.id, user.sandbox ? 1 : 0).lastInsertRowid));
   return b;
 }
