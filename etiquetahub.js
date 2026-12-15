@@ -8695,12 +8695,9 @@ function gReturned(user) {
   }).slice(0, 40).map(r => { const o = db.prepare('SELECT order_number, meta, items FROM orders WHERE id=?').get(r.order_id) || {}; let cu = ''; try { cu = JSON.parse(o.meta || '{}').customer || ''; } catch {} return { number: o.order_number, customer: cu, by: r.name, note: r.note, at: scanHour(r.at), items: gItems(o).slice(0, 3).map(i => `${i.qty || 1}x ${i.name}${i.variant ? ' · ' + i.variant : ''}`) }; });
 }
 // ---- tandas: quien revisa pistolea las etiquetas que entrega y elige a quién ----
-const GB_STALE = 20 * 60e3;
 const gBatchOf = (orderId, sbx) => db.prepare('SELECT b.* FROM g_batch_item i JOIN g_batch b ON b.id=i.batch_id WHERE i.order_id=? AND b.sbx=? ORDER BY b.id DESC LIMIT 1').get(orderId, sbx ? 1 : 0);
 function gBatchOpen(user, create) {
   let b = db.prepare('SELECT * FROM g_batch WHERE by_user=? AND closed_at IS NULL ORDER BY id DESC LIMIT 1').get(user.id);
-  // una tanda abierta es solo lo que se pistoleó "en este momento": si pasaron 20 min sin agregar nada, se descarta y se parte de cero
-  if (b) { const last = db.prepare('SELECT MAX(at) t FROM g_batch_item WHERE batch_id=?').get(b.id).t || b.at; if (Date.now() - gUtc(last) > GB_STALE) { db.prepare('DELETE FROM g_batch_item WHERE batch_id=?').run(b.id); db.prepare('DELETE FROM g_batch WHERE id=?').run(b.id); b = null; } }
   if (!b && create) b = db.prepare('SELECT * FROM g_batch WHERE id=?').get(Number(db.prepare('INSERT INTO g_batch (by_user, sbx) VALUES (?,?)').run(user.id, user.sandbox ? 1 : 0).lastInsertRowid));
   return b;
 }
