@@ -7274,7 +7274,8 @@ async function route(req, res) {
     if (step === 'sep' && rev) { log('alert', 'duplicado'); return ok(res, { ...base, result: 'dupdone', kind: 'ready', why: `Ya está separado y revisado (${rev.user_name}, ${scanHour(rev.at)})`, history: scanHist(o.id) }); }
     // etiqueta de otra persona (la pistoleó antes o se la entregaron en una tanda): decide su dueño, y si no responde, quien revisa
     if (step === 'sep' && sep && sep.user_id !== user.id) { const f = gFoundOpen(o, user, sep.user_id); return ok(res, { ...base, result: 'other', owner: sep.user_name, found: f.id, why: `Esta etiqueta es de ${sep.user_name} (la tomó a las ${scanHour(sep.at)}). Ya le avisamos.` }); }
-    if (step === 'sep' && !sep) { const bt = gBatchOf(o.id, user.sandbox); if (bt && bt.to_user && bt.to_user !== user.id) { const ow = db.prepare('SELECT name FROM users WHERE id=?').get(bt.to_user); const f = gFoundOpen(o, user, bt.to_user); return ok(res, { ...base, result: 'other', owner: ow?.name || '', found: f.id, why: `Esta etiqueta se la entregaron a ${ow?.name || 'otra persona'}. Ya le avisamos.` }); } }
+    if (step === 'sep' && !sep && user.role === 'admin') db.prepare("UPDATE g_found SET status='void', decided_at=datetime('now') WHERE order_id=? AND sbx=? AND status='pending'").run(o.id, user.sandbox ? 1 : 0);
+    if (step === 'sep' && !sep && user.role !== 'admin') { const bt = gBatchOf(o.id, user.sandbox); if (bt && bt.to_user && bt.to_user !== user.id) { const ow = db.prepare('SELECT name FROM users WHERE id=?').get(bt.to_user); const f = gFoundOpen(o, user, bt.to_user); return ok(res, { ...base, result: 'other', owner: ow?.name || '', found: f.id, why: `Esta etiqueta se la entregaron a ${ow?.name || 'otra persona'}. Ya le avisamos.` }); } }
     // revisar algo que nadie separó: si venía en una tanda, queda separado por esa persona; si no, se pregunta
     let autoSep = null;
     if (step === 'rev' && !sep) {
