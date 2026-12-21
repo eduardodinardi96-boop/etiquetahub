@@ -5424,10 +5424,15 @@ function groupByPublication(rows) {
     if (r.ads_cost != null) { x._adc = (x._adc || 0) + r.ads_cost; x._ada = (x._ada || 0) + (r.ads_amount || 0); x._ads = true; x.tacos_src = r.tacos_src; }
     if (x.tacos == null && r.tacos != null) { x.tacos = r.tacos; x.tacos_src = r.tacos_src; }
   }
+  // índice por ID: antes se recorría el catálogo completo por cada publicación (con miles de variantes dejaba el servidor pegado)
+  const byId = new Map();
+  rows.forEach((r, i) => { if (!r.id) return; const k = r.mk + '|' + r.id; let a = byId.get(k); if (!a) byId.set(k, a = []); a.push({ i, r }); });
   return [...g.values()].map(x => {
     // precio: el más barato vigente entre sus variantes (la promoción más económica); comisión y envío de esa variante
-    const price = Math.min(...[...x.prices.keys()].filter(v => v > 0).concat([Infinity])) === Infinity ? [...x.prices.keys()][0] : Math.min(...[...x.prices.keys()].filter(v => v > 0));
-    const ref = rows.find(r => r.mk === x.mk && r.price === price && x.ids.includes(r.id)) || x;
+    const pos = [...x.prices.keys()].filter(v => v > 0);
+    const price = pos.length ? Math.min(...pos) : [...x.prices.keys()][0];
+    let best = null; for (const id of new Set(x.ids)) for (const c of byId.get(x.mk + '|' + id) || []) if (c.r.price === price && (!best || c.i < best.i)) best = c;
+    const ref = best ? best.r : x;
     const out = { ...x, price, regular: ref.regular ?? null, base: ref.base ?? null, fee: ref.fee, ship: ref.ship, ship_src: ref.ship_src, id: x.ids[0] || '', sku: [...new Set(x.skus)].length === 1 ? x.skus[0] : (x.skus.length ? x.skus.length + ' SKU' : ''), url: ref.url || x.url };
     // TACOS de la publicación = gasto total en publicidad / ventas totales de todas sus variantes
     if (x._ads && x._ada > 0) out.tacos = Math.round(x._adc / x._ada * 1000) / 10;
@@ -5439,10 +5444,19 @@ function groupByPublication(rows) {
 
 // ---------- armado por vendedor (en segundo plano, con caché) ----------
 const building = new Map();
+const cacheMemo = new Map(), groupMemo = new WeakMap();
 function cached(sellerId) {
+  // el catálogo guardado puede pesar varios MB: se interpreta una vez y se reutiliza hasta que se vuelva a guardar
+  if (cacheMemo.has(sellerId)) return cacheMemo.get(sellerId);
   const r = db.prepare('SELECT data, at FROM profit_cache WHERE seller_id=?').get(sellerId);
   if (!r) return null;
-  try { return { ...JSON.parse(r.data), at: r.at }; } catch { return null; }
+  try { const c = { ...JSON.parse(r.data), at: r.at }; cacheMemo.set(sellerId, c); return c; } catch { return null; }
+}
+// publicaciones ya agrupadas del catálogo guardado; cada consulta recibe su propia copia de las filas
+function groupedOf(c) {
+  if (!c || !Array.isArray(c.items)) return [];
+  let g = groupMemo.get(c); if (!g) { g = groupByPublication(c.items); groupMemo.set(c, g); }
+  return g.map(r => ({ ...r }));
 }
 async function build(sellerId) {
   const sync = require('./sync');
@@ -5465,7 +5479,7 @@ async function build(sellerId) {
     }
   }
   const data = { items: rows, errors: [...errors], v: CACHE_V, retry: Boolean(errors.adsAuth), pricesAt: Date.now() };
-  db.prepare('INSERT INTO profit_cache (seller_id, data, at) VALUES (?,?,?) ON CONFLICT(seller_id) DO UPDATE SET data=excluded.data, at=excluded.at').run(sellerId, JSON.stringify(data), Date.now());
+  db.prepare('INSERT INTO profit_cache (seller_id, data, at) VALUES (?,?,?) ON CONFLICT(seller_id) DO UPDATE SET data=excluded.data, at=excluded.at').run(sellerId, JSON.stringify(data), Date.now()); cacheMemo.delete(sellerId);
   return data;
 }
 function refresh(sellerId, force) {
@@ -5509,7 +5523,7 @@ async function refreshPrices(sellerId) {
   if (cur && cur.at !== c.at) return;
   c.pricesAt = Date.now();
   const { at, ...data } = c;
-  db.prepare('UPDATE profit_cache SET data=? WHERE seller_id=?').run(JSON.stringify(data), sellerId);
+  db.prepare('UPDATE profit_cache SET data=? WHERE seller_id=?').run(JSON.stringify(data), sellerId); cacheMemo.delete(sellerId);
   return changed;
 }
 function refreshPricesSoon(sellerId, maxAgeMs) {
@@ -5548,13 +5562,13 @@ function unitsInRange(sellerId, rows, from, to, rets = []) {
 }
 
 async function get(sellerId, { force = false, wait = 2500, from = null, to = null, rets = [] } = {}) {
-  const p = refresh(sellerId, force);
+  const _a = Date.now(); const p = refresh(sellerId, force);
   if (p) await Promise.race([p, sleep(wait)]);
   else { const q = refreshPricesSoon(sellerId, 3 * 60e3); if (q) await Promise.race([q, sleep(wait)]); }
-  const c = cached(sellerId);
+  const _b = Date.now(); const c = cached(sellerId); const _c = Date.now();
   const saved = {};
   for (const r of db.prepare('SELECT marketplace, key, cost, fee_pct, ship, tacos FROM item_cost WHERE seller_id=?').all(sellerId)) saved[r.marketplace + '|' + r.key] = { cost: r.cost, fee_pct: r.fee_pct, ship: r.ship, tacos: r.tacos };
-  return { loading: building.has(sellerId), pricing: pricing.has(sellerId), at: c?.at || null, prices_at: c?.pricesAt || c?.at || null, ...(() => { const rows = from && to ? unitsInRange(sellerId, groupByPublication(c?.items || []), from, to, rets) : groupByPublication(c?.items || []); return { rows, ret_loose: rows.ret_loose || {} }; })(), from, to, errors: c?.errors || [], saved };
+  return { loading: building.has(sellerId), pricing: pricing.has(sellerId), at: c?.at || null, prices_at: c?.pricesAt || c?.at || null, ...(() => { const rows = from && to ? unitsInRange(sellerId, groupedOf(c), from, to, rets) : groupedOf(c); return { rows, ret_loose: rows.ret_loose || {} }; })(), from, to, errors: c?.errors || [], saved, _t: { espera: _b - _a, leer: _c - _b, agrupar_y_unidades: Date.now() - _c, armando: building.has(sellerId), precios: pricing.has(sellerId), items: (c?.items || []).length } };
 }
 function save(sellerId, b) {
   const mk = String(b.marketplace || ''), key = String(b.key || '').slice(0, 200);
@@ -8304,12 +8318,13 @@ async function route(req, res) {
     let from = isDay(url.searchParams.get('from')) ? url.searchParams.get('from') : null;
     if (!from) { const d = new Date(to + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - 29); from = d.toISOString().slice(0, 10); }
     if (from > to) from = to;
-    const R = require('./returns');
-    const rd = await R.get(sid, from, to).catch(() => null);
+    const R = require('./returns'); const _t = { t0: Date.now() };
+    const rd = await R.get(sid, from, to).catch(() => null); _t.devol = Date.now() - _t.t0;
     let rets = []; try { rets = R.items(sid, from, to); } catch { /* sin devoluciones */ }
-    const pd = await require('./profit').get(sid, { force: url.searchParams.get('refresh') === '1', from, to, rets });
+    const _t1 = Date.now(); const pd = await require('./profit').get(sid, { force: url.searchParams.get('refresh') === '1', from, to, rets }); _t.catalogo = Date.now() - _t1; _t.partes = pd._t; delete pd._t; const _t2 = Date.now();
     try { const sk = skuCtx(sid), bm = sales.blockedMatcher(), ffS = Boolean(require('./spaces').ffOnForSeller(sid)); for (const r of pd.rows || []) { const pubs = [...(r.ids || []), ...(r.sku && !/ SKU$/.test(r.sku) ? [r.sku] : [])]; const lk = sk.find(r.mk, r.title, pubs); r.ff = ffS; { const ks = pubs.slice(0, 200), bs = ks.map(k => bm({ seller_id: sid, marketplace: r.mk, sku: k, pub_id: k })), nb = bs.filter(Boolean).length; r.blk = !nb ? '' : nb >= ks.length && !bs.includes('part') ? 'all' : 'part'; } r.pubs = pubs.slice(0, 60); r.asku = lk ? lk.sku : ''; r.amult = lk ? lk.mult : 1; r.sku_cost = lk && sk.costs.has(lk.sku) ? sk.costs.get(lk.sku) : null; } } catch (e) { console.warn('[sku]', e.message); }
-    return ok(res, { ...pd, returns: rd });
+    _t.sku = Date.now() - _t2; _t.total = Date.now() - _t.t0; delete _t.t0; if (_t.total > 3000) console.warn('[ganancia lenta]', sid, JSON.stringify(_t));
+    return ok(res, { ...pd, returns: rd, ...(url.searchParams.get('dbg') === '1' && user.role === 'admin' ? { _t } : {}) });
   }
   if (p === '/api/profit/save' && m === 'POST') {
     if (user.role === 'fulfillment') return fail(res, 403, 'No permitido');
