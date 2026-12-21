@@ -3764,6 +3764,7 @@ function connObj(row) {
 }
 
 let famStmt = null;
+const excWord = v => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, '');
 // Normaliza: mayúsculas, sin espacios/guiones, y el ID de Mercado Libre con o sin "MLC" (MLC123 = 123)
 const normKey = v => { const x = String(v).trim().toUpperCase().replace(/[\s#-]+/g, ''); return [x, x.replace(/^MLC/, '')]; };
 // Reglas de bloqueo por vendedor ya normalizadas (se rearman cada 3 s o al cambiar la lista): antes se leían y
@@ -3773,12 +3774,18 @@ function rulesOf(sellerId) {
   const c = ruleCache.get(sellerId);
   if (c && Date.now() - c.at < 3000) return c;
   const rows = db.prepare('SELECT marketplace, value FROM blocklist WHERE seller_id = ? ORDER BY id').all(sellerId);
-  const any = new Map(), byMk = new Map();
+  const any = new Map(), byMk = new Map(), exc = new Map(), only = new Map();
   for (const r of rows) {
+    // "ID=COLOR": se bloquea SOLO esa variante (ese color) de la publicación
+    const eq = String(r.value).indexOf('=');
+    if (eq > 0) { const w = excWord(String(r.value).slice(eq + 1)); if (w) for (const k of normKey(String(r.value).slice(0, eq))) if (k) only.set(k, [...(only.get(k) || []), { mk: r.marketplace, w, value: r.value }]); continue; }
+    // "ID@COLOR": excepción — esa variante de un producto bloqueado SÍ la trabaja el fulfillment
+    const at = String(r.value).indexOf('@');
+    if (at > 0) { const w = excWord(String(r.value).slice(at + 1)); if (w) for (const k of normKey(String(r.value).slice(0, at))) if (k) exc.set(k, [...(exc.get(k) || []), { mk: r.marketplace, w }]); continue; }
     const target = r.marketplace === 'any' ? any : (byMk.get(r.marketplace) || byMk.set(r.marketplace, new Map()).get(r.marketplace));
     for (const k of normKey(r.value)) if (k && !target.has(k)) target.set(k, r);
   }
-  const out = { at: Date.now(), any, byMk };
+  const out = { at: Date.now(), any, byMk, exc, only };
   ruleCache.set(sellerId, out);
   return out;
 }
@@ -3787,7 +3794,7 @@ function blockedBy(order) {
   if (!require('./spaces').ffOnForSeller(order.seller_id)) return [];
   const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
   const R = rulesOf(order.seller_id);
-  if (!R.any.size && !R.byMk.size) return [];
+  if (!R.any.size && !R.byMk.size && !R.only.size) return [];
   const mkRules = R.byMk.get(order.marketplace);
   const hits = [];
   // ID de familia / producto guardado (por si Mercado Libre no lo entregó en esta sincronización)
@@ -3798,6 +3805,8 @@ function blockedBy(order) {
     const keys = [it.sku, it.pub_id, it.fam_id, it.up_id, saved?.family_id, saved?.up_id].filter(Boolean).flatMap(normKey); // también el ID de familia / producto de Mercado Libre
     let r = null;
     for (const k of keys) { if (!k) continue; r = (mkRules && mkRules.get(k)) || R.any.get(k); if (r) break; }
+    if (!r && R.only.size && it.variant) { const vv = excWord(it.variant); for (const k of keys) { const o = (R.only.get(k) || []).find(e => (e.mk === 'any' || e.mk === order.marketplace) && vv.includes(e.w)); if (o) { r = o; break; } } }
+    if (r && R.exc.size && it.variant) { const vv = excWord(it.variant); if (keys.some(k => (R.exc.get(k) || []).some(e => (e.mk === 'any' || e.mk === order.marketplace) && vv.includes(e.w)))) r = null; }
     if (r) hits.push({ index, sku: it.sku, pub_id: it.pub_id, name: it.name, rule: r.value });
   });
   return hits;
@@ -4279,17 +4288,31 @@ function baseTitle(t) {
 // ¿El producto vendido está en la lista de bloqueados del vendedor? (el fulfillment no lo trabaja)
 function blockedMatcher() {
   const norm = v => { const x = String(v || '').trim().toUpperCase().replace(/[\s#-]+/g, ''); return x ? [x, x.replace(/^MLC/, '')] : []; };
-  const rules = new Map();
+  const rules = new Map(), excs = new Map(), onlys = new Map();
+  const xw = v => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, '');
   const ffOn = require('./spaces').ffOnForSeller;
   for (const b of db.prepare('SELECT seller_id, marketplace, value FROM blocklist').all()) {
     if (!ffOn(b.seller_id)) continue; // espacio sin fulfillment: nada bloqueado
+    const eq = String(b.value).indexOf('=');
+    if (eq > 0) { if (!onlys.has(b.seller_id)) onlys.set(b.seller_id, []); onlys.get(b.seller_id).push({ mk: b.marketplace, keys: norm(String(b.value).slice(0, eq)), w: xw(String(b.value).slice(eq + 1)) }); continue; } // solo un color
+    const at = String(b.value).indexOf('@');
+    if (at > 0) { if (!excs.has(b.seller_id)) excs.set(b.seller_id, []); excs.get(b.seller_id).push({ mk: b.marketplace, keys: norm(String(b.value).slice(0, at)), w: xw(String(b.value).slice(at + 1)) }); continue; } // excepción por color
     if (!rules.has(b.seller_id)) rules.set(b.seller_id, []);
     rules.get(b.seller_id).push({ mk: b.marketplace, keys: norm(b.value) });
   }
   return r => {
-    const list = rules.get(r.seller_id); if (!list) return false;
+    const list = rules.get(r.seller_id) || [], on = onlys.get(r.seller_id) || []; if (!list.length && !on.length) return false;
     const keys = new Set([...norm(r.sku), ...norm(r.pub_id), ...norm(r.family_id), ...norm(r.up_id)]);
-    return list.some(x => (x.mk === 'any' || x.mk === r.marketplace) && x.keys.some(k => keys.has(k)));
+    if (!list.some(x => (x.mk === 'any' || x.mk === r.marketplace) && x.keys.some(k => keys.has(k)))) {
+      const o = on.filter(x => (x.mk === 'any' || x.mk === r.marketplace) && x.keys.some(k => keys.has(k)));
+      if (!o.length) return false;
+      if (r.variant) { const vv = xw(r.variant); return o.some(x => x.w && vv.includes(x.w)); }
+      return 'part';
+    }
+    const ex = (excs.get(r.seller_id) || []).filter(x => (x.mk === 'any' || x.mk === r.marketplace) && x.keys.some(k => keys.has(k)));
+    if (!ex.length) return true;
+    if (r.variant) { const vv = xw(r.variant); return !ex.some(x => x.w && vv.includes(x.w)); }
+    return 'part'; // sin variante a la vista: la publicación está bloqueada solo en parte
   };
 }
 // Ventas de Mercado Libre que pasaron por el fulfillment: las que tuvieron etiqueta en EtiquetaHub (no Full).
@@ -8261,7 +8284,7 @@ async function route(req, res) {
       for (const s of (rq === 'all' ? vis : [rqN])) {
         const nm = db.prepare('SELECT name FROM sellers WHERE id=?').get(s)?.name || '', sk = skuCtx(s), bm = sales.blockedMatcher(), ffS = Boolean(require('./spaces').ffOnForSeller(s));
         const pd = await require('./profit').get(s, { from: fromL, to: toL, rets: [], wait: 1200 }).catch(() => ({ rows: [] })); if (pd.loading) loading = true;
-        for (const r of pd.rows || []) { const pubs = [...(r.ids || []), ...(r.sku && !/ SKU$/.test(r.sku) ? [r.sku] : [])], lk = sk.find(r.mk, r.title, pubs); const nb = pubs.slice(0, 200).filter(k => bm({ seller_id: s, marketplace: r.mk, sku: k, pub_id: k })).length; rowsL.push({ ff: ffS, blk: !nb ? '' : nb >= Math.min(pubs.length, 200) ? 'all' : 'part', seller_id: s, seller: nm, mk: r.mk, key: s + ':' + r.key, title: r.title, thumb: r.thumb || '', variants: r.variants || 1, listing: r.listing || '', units: r.units || 0, pubs: pubs.slice(0, 60), asku: lk ? lk.sku : '', amult: lk ? lk.mult : 1 }); }
+        for (const r of pd.rows || []) { const pubs = [...(r.ids || []), ...(r.sku && !/ SKU$/.test(r.sku) ? [r.sku] : [])], lk = sk.find(r.mk, r.title, pubs); const bs = pubs.slice(0, 200).map(k => bm({ seller_id: s, marketplace: r.mk, sku: k, pub_id: k })), nb = bs.filter(Boolean).length; rowsL.push({ ff: ffS, blk: !nb ? '' : nb >= Math.min(pubs.length, 200) && !bs.includes('part') ? 'all' : 'part', seller_id: s, seller: nm, mk: r.mk, key: s + ':' + r.key, title: r.title, thumb: r.thumb || '', variants: r.variants || 1, listing: r.listing || '', units: r.units || 0, pubs: pubs.slice(0, 60), asku: lk ? lk.sku : '', amult: lk ? lk.mult : 1 }); }
       }
       return ok(res, { limited: true, all: rq === 'all', from: fromL, to: toL, loading, rows: rowsL, saved: {}, errors: [] });
     }
@@ -8276,7 +8299,7 @@ async function route(req, res) {
     const rd = await R.get(sid, from, to).catch(() => null);
     let rets = []; try { rets = R.items(sid, from, to); } catch { /* sin devoluciones */ }
     const pd = await require('./profit').get(sid, { force: url.searchParams.get('refresh') === '1', from, to, rets });
-    try { const sk = skuCtx(sid), bm = sales.blockedMatcher(), ffS = Boolean(require('./spaces').ffOnForSeller(sid)); for (const r of pd.rows || []) { const pubs = [...(r.ids || []), ...(r.sku && !/ SKU$/.test(r.sku) ? [r.sku] : [])]; const lk = sk.find(r.mk, r.title, pubs); r.ff = ffS; { const ks = pubs.slice(0, 200), nb = ks.filter(k => bm({ seller_id: sid, marketplace: r.mk, sku: k, pub_id: k })).length; r.blk = !nb ? '' : nb >= ks.length ? 'all' : 'part'; } r.pubs = pubs.slice(0, 60); r.asku = lk ? lk.sku : ''; r.amult = lk ? lk.mult : 1; r.sku_cost = lk && sk.costs.has(lk.sku) ? sk.costs.get(lk.sku) : null; } } catch (e) { console.warn('[sku]', e.message); }
+    try { const sk = skuCtx(sid), bm = sales.blockedMatcher(), ffS = Boolean(require('./spaces').ffOnForSeller(sid)); for (const r of pd.rows || []) { const pubs = [...(r.ids || []), ...(r.sku && !/ SKU$/.test(r.sku) ? [r.sku] : [])]; const lk = sk.find(r.mk, r.title, pubs); r.ff = ffS; { const ks = pubs.slice(0, 200), bs = ks.map(k => bm({ seller_id: sid, marketplace: r.mk, sku: k, pub_id: k })), nb = bs.filter(Boolean).length; r.blk = !nb ? '' : nb >= ks.length && !bs.includes('part') ? 'all' : 'part'; } r.pubs = pubs.slice(0, 60); r.asku = lk ? lk.sku : ''; r.amult = lk ? lk.mult : 1; r.sku_cost = lk && sk.costs.has(lk.sku) ? sk.costs.get(lk.sku) : null; } } catch (e) { console.warn('[sku]', e.message); }
     return ok(res, { ...pd, returns: rd });
   }
   if (p === '/api/profit/save' && m === 'POST') {
