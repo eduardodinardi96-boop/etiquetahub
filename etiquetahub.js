@@ -6975,6 +6975,7 @@ db.exec('CREATE TABLE IF NOT EXISTS flex_driver (driver_id TEXT PRIMARY KEY, nam
 // Un pack se asocia al SKU de la prenda suelta indicando cuántas unidades trae. El costo se guarda una vez por SKU (por unidad).
 db.exec("CREATE TABLE IF NOT EXISTS sku_link (seller_id INTEGER NOT NULL, marketplace TEXT NOT NULL, key TEXT NOT NULL, sku TEXT NOT NULL, mult INTEGER NOT NULL DEFAULT 1, updated_at TEXT, PRIMARY KEY (seller_id, marketplace, key))");
 db.exec('CREATE TABLE IF NOT EXISTS sku_cost (seller_id INTEGER NOT NULL, sku TEXT NOT NULL, cost REAL, updated_at TEXT, PRIMARY KEY (seller_id, sku))');
+const catZeroCache = new Map(); // publicaciones sin ventas por cuenta (Proveedor Fulfillment)
 // Precio que cobra el proveedor fulfillment por una publicación que todavía no tiene SKU asociativo (las que sí, usan el costo del SKU)
 db.exec('CREATE TABLE IF NOT EXISTS prov_price (seller_id INTEGER NOT NULL, marketplace TEXT NOT NULL, key TEXT NOT NULL, price REAL, updated_at TEXT, PRIMARY KEY (seller_id, marketplace, key))');
 // Precio del proveedor por SKU asociativo: independiente del costo que usa Análisis de ventas (cada empresa compra a otro precio)
@@ -8408,15 +8409,21 @@ async function route(req, res) {
         for (const r of out.rows) { const k = r.seller_id + '|' + r.marketplace; let st = have.get(k); if (!st) have.set(k, st = new Set()); for (const x of [...(r.pubList || []), ...(r.pubs || [])]) st.add(String(x).toUpperCase()); st.add('T:' + skuNt(r.name)); }
         for (const s of (Array.isArray(sid) ? sid : [sid])) {
           if (!ffOnF(s)) continue;
-          const nm = db.prepare('SELECT name FROM sellers WHERE id=?').get(s)?.name || '', sk = skuCtx(s);
-          for (const c of prof.catalog(s)) {
-            const ids = c.ids || [], set = have.get(s + '|' + c.mk);
-            if (set && (set.has('T:' + skuNt(c.title)) || ids.some(i => set.has(String(i).toUpperCase())))) continue;
-            const pubs = [...ids, ...(c.sku && !/ SKU$/.test(c.sku) ? [c.sku] : [])], ks = pubs.slice(0, 200), bs = ks.map(k => bm({ seller_id: s, marketplace: c.mk, sku: k, pub_id: k })), nb = bs.filter(Boolean).length;
-            if (nb && nb >= ks.length && !bs.includes('part')) continue; // bloqueada completa: no la trabaja el proveedor
-            const lk = sk.find(c.mk, c.title, pubs);
-            out.rows.push({ qty: 0, orders: 0, byMk: {}, byDay: {}, seller: nm, seller_id: s, marketplace: c.mk, pub_id: ids.length > 1 ? `${ids.length} publicaciones` : (ids[0] || ''), name: c.title, variants: [], blk: nb ? 'part' : '', pubs: pubs.slice(0, 60), asku: lk ? lk.sku : '', amult: lk ? lk.mult : 1, thumb: '', ff: true, zero: true });
+          // la lista de publicaciones de la cuenta (sin las bloqueadas) se arma una vez por minuto: no depende de las fechas
+          let cc = catZeroCache.get(s);
+          if (!cc || Date.now() - cc.at > 60e3) {
+            const nm = db.prepare('SELECT name FROM sellers WHERE id=?').get(s)?.name || '', sk = skuCtx(s), list = [];
+            for (const c of prof.catalog(s)) {
+              const ids = c.ids || [], pubs = [...ids, ...(c.sku && !/ SKU$/.test(c.sku) ? [c.sku] : [])];
+              // bloqueada = todas sus publicaciones (IDs) están bloqueadas; el SKU suelto del vendedor no cuenta para esto
+              const ks = (ids.length ? ids : pubs).slice(0, 200), bs = ks.map(k => bm({ seller_id: s, marketplace: c.mk, sku: k, pub_id: k })), nb = bs.filter(Boolean).length;
+              if (nb && nb >= ks.length && !bs.includes('part')) continue; // bloqueada completa: no la trabaja el proveedor
+              const lk = sk.find(c.mk, c.title, pubs);
+              list.push({ tk: 'T:' + skuNt(c.title), idsU: ids.map(i => String(i).toUpperCase()), row: { qty: 0, orders: 0, byMk: {}, byDay: {}, seller: nm, seller_id: s, marketplace: c.mk, pub_id: ids.length > 1 ? `${ids.length} publicaciones` : (ids[0] || ''), name: c.title, variants: [], blk: nb ? 'part' : '', pubs: pubs.slice(0, 60), asku: lk ? lk.sku : '', amult: lk ? lk.mult : 1, thumb: '', ff: true, zero: true } });
+            }
+            cc = { at: Date.now(), list }; catZeroCache.set(s, cc);
           }
+          for (const x of cc.list) { const set = have.get(s + '|' + x.row.marketplace); if (set && (set.has(x.tk) || x.idsU.some(i => set.has(i)))) continue; out.rows.push({ ...x.row, byMk: {}, byDay: {}, variants: [] }); }
         }
       } catch (e) { console.warn('[catalogo]', e.message); }
     }
