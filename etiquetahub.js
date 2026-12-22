@@ -8402,8 +8402,11 @@ async function route(req, res) {
     if (opts.noMoney) for (const r of out.rows) { delete r.amount; for (const v of r.variants) delete v.amount; }
     if (otherView) for (const r of out.rows) { if (r.seller_id === user.seller_id) continue; delete r.amount; for (const v of r.variants) delete v.amount; }
     try { const ctxs = new Map(); for (const r of out.rows) { if (!r.seller_id) continue; if (!ctxs.has(r.seller_id)) ctxs.set(r.seller_id, skuCtx(r.seller_id)); const sk = ctxs.get(r.seller_id), skus = r.variants.map(v => v.sku).filter(Boolean), pubs = [...(r.pubList || []), ...skus]; const lk = sk.find(r.marketplace, r.name, pubs); r.pubs = pubs.slice(0, 60); r.asku = lk ? lk.sku : ''; r.amult = lk ? lk.mult : 1; r.thumb = noMoney ? '' : skuThumb(r.marketplace, r.marketplace === 'fa' ? skus : [...(r.pubList || []), ...skus]); r.ff = Boolean(require('./spaces').ffOnForSeller(r.seller_id)); } } catch (e) { console.warn('[sku]', e.message); }
+    // Quién ve la sección completa (precios del proveedor y publicaciones sin ventas): el administrador, el proveedor y los
+    // vendedores que el dueño autorizó (ajuste prov_view_users, por número de usuario)
+    const provView = ['admin', 'fulfillment'].includes(user.role) || (() => { try { return JSON.parse(settings.get('prov_view_users') || '[3,4]').map(Number).includes(Number(user.id)); } catch { return false; } })();
     // Proveedor Fulfillment: también las publicaciones sin ventas en el período (con 0), para ver todo lo que cubre cada SKU
-    if (noMoney && !allNf && url.searchParams.get('catalog') === '1' && ['admin', 'fulfillment'].includes(user.role)) {
+    if (noMoney && !allNf && url.searchParams.get('catalog') === '1' && provView) {
       try {
         const prof = require('./profit'), bm = sales.blockedMatcher(), ffOnF = require('./spaces').ffOnForSeller, have = new Map();
         for (const r of out.rows) { const k = r.seller_id + '|' + r.marketplace; let st = have.get(k); if (!st) have.set(k, st = new Set()); for (const x of [...(r.pubList || []), ...(r.pubs || [])]) st.add(String(x).toUpperCase()); st.add('T:' + skuNt(r.name)); }
@@ -8427,7 +8430,7 @@ async function route(req, res) {
         }
       } catch (e) { console.warn('[catalogo]', e.message); }
     }
-    if (noMoney && !allNf && ['admin', 'fulfillment'].includes(user.role)) {
+    if (noMoney && !allNf && provView) {
       try {
         const ctxs = new Map(), q = db.prepare('SELECT price FROM prov_price WHERE seller_id=? AND marketplace=? AND key=?');
         const psku = new Map(db.prepare('SELECT sku, price FROM prov_sku WHERE space_key=? AND price IS NOT NULL').all(-(user.space_id || 1)).map(x => [x.sku, x.price]));
