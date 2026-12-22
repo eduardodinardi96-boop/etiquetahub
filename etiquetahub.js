@@ -8440,16 +8440,19 @@ async function route(req, res) {
           if (r.asku) r.pprice = psku.has(r.asku) ? psku.get(r.asku) : null; // precio del proveedor por unidad del SKU (no es el costo de Análisis de ventas)
           else { const x = q.get(r.seller_id, r.marketplace, 'T:' + skuNt(r.name)); r.pprice = x && x.price != null ? x.price : null; }
         }
-        out.prov = { edit: user.role === 'admin' };
+        out.prov = { edit: true };
       } catch (e) { console.warn('[prov]', e.message); }
     }
     return ok(res, out);
   }
   // Precio del proveedor para una publicación sin SKU asociativo (solo el administrador lo escribe)
   if (p === '/api/prov-price' && m === 'POST') {
-    if (user.role !== 'admin') return fail(res, 403, 'Solo el administrador puede cambiar los precios del proveedor');
+    const provEd = ['admin', 'fulfillment'].includes(user.role) || (() => { try { return JSON.parse(settings.get('prov_view_users') || '[3,4]').map(Number).includes(Number(user.id)); } catch { return false; } })();
+    if (!provEd) return fail(res, 403, 'No tienes permiso para cambiar los precios del proveedor');
     const b = await readBody(req).catch(() => ({})), sid = Number(b.seller_id), mk = String(b.marketplace || ''), key = 'T:' + skuNt(b.title), skuN = String(b.sku || '').trim();
-    if (!skuN && (!sid || !vis.includes(sid) || !mk || key.length < 3)) return fail(res, 400, 'Falta la publicación');
+    const sidOk = sid && (vis.includes(sid) || !!db.prepare('SELECT 1 FROM sellers WHERE id=? AND space_id=?').get(sid, user.space_id || 1));
+    if (!skuN && (!sidOk || !mk || key.length < 3)) return fail(res, 400, 'Falta la publicación');
+    console.log('[precio-proveedor]', user.name || user.id, skuN || (sid + ' ' + mk + ' ' + key), b.price);
     const raw = String(b.price == null ? '' : b.price).replace(/[^0-9.,]/g, '').replace(/\./g, '').replace(',', '.'), price = raw === '' ? null : Math.max(0, Math.min(10000000, Math.round(Number(raw) || 0)));
     if (skuN) { // precio del proveedor para un SKU asociativo: se guarda aparte, sin tocar el costo del SKU
       const sk = -(user.space_id || 1);
