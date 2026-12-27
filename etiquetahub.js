@@ -4331,42 +4331,55 @@ const wentOut = (state, m) => state === 'shipped' || Boolean(m && m.out) || ['sh
 const keptCache = new Map();
 function keptCancelled(sellerId, from, to) {
   const ck = JSON.stringify([sellerId, from, to]), hit = keptCache.get(ck);
-  if (hit && Date.now() - hit.at < 60e3) return hit.rows.map(r => ({ ...r }));
+  if (hit && Date.now() - hit.at < 5 * 60e3) return hit.rows.map(r => ({ ...r })); // cambia poco: se recalcula cada 5 minutos
   const out = [];
   try {
-    const f = sidF(sellerId, 'o.seller_id');
+    const f = sidF(sellerId, 'o.seller_id'), fs = sidF(sellerId, 'seller_id');
     const sql = d => d.toISOString().slice(0, 19).replace('T', ' ');
-    const since = sql(new Date(new Date(from + 'T12:00:00Z').getTime() - 20 * 864e5)), until = sql(new Date(new Date(to + 'T12:00:00Z').getTime() + 3 * 864e5));
+    const at = (day, n) => new Date(new Date(day + 'T12:00:00Z').getTime() + n * 864e5);
+    // el pedido se guarda a los minutos de la venta: basta mirar unos días alrededor del período
+    const since = sql(at(from, -4)), until = sql(at(to, 3));
     // ventas que siguen registradas (por número de venta y por carrito), para no contar dos veces
     const have = new Set();
-    for (const s of db.prepare("SELECT marketplace, external_id, pack FROM sales WHERE marketplace IN ('ml','fa','pa') AND day >= ? AND day <= ?").all(localDay(new Date(new Date(from + 'T12:00:00Z').getTime() - 25 * 864e5)), localDay(new Date(new Date(to + 'T12:00:00Z').getTime() + 5 * 864e5)))) { have.add(s.marketplace + '|' + s.external_id); if (s.pack) have.add(s.marketplace + '|' + s.pack); }
+    for (const s of db.prepare(`SELECT marketplace, external_id, pack FROM sales WHERE day >= ? AND day <= ? AND marketplace IN ('ml','fa','pa')${fs.sql}`).all(localDay(at(from, -8)), localDay(at(to, 5)), ...fs.args)) { have.add(s.marketplace + '|' + s.external_id); if (s.pack) have.add(s.marketplace + '|' + s.pack); }
     const fam = db.prepare('SELECT family, family_id, up_id FROM item_family WHERE marketplace=? AND pub_id=?');
-    const itemsOf = db.prepare('SELECT items FROM orders WHERE id=?');
-    for (const o of db.prepare(`SELECT o.id, o.seller_id, o.marketplace, o.external_id, o.order_number, o.sold_at, o.created_at, o.state, o.meta, s.name seller FROM orders o LEFT JOIN sellers s ON s.id = o.seller_id WHERE o.marketplace IN ('ml','fa','pa') AND o.created_at >= ? AND o.created_at <= ?${f.sql}`).all(since, until, ...f.args)) {
-      let m = {}; try { m = JSON.parse(o.meta || '{}'); } catch { /* sin datos */ }
+    const more = db.prepare('SELECT items, meta FROM orders WHERE id=?');
+    // primero lo barato: casi todos los pedidos tienen su venta registrada y se descartan sin leer nada más
+    for (const o of db.prepare(`SELECT o.id, o.seller_id, o.marketplace, o.external_id, o.order_number, o.sold_at, o.created_at, o.state, s.name seller FROM orders o LEFT JOIN sellers s ON s.id = o.seller_id WHERE o.marketplace IN ('ml','fa','pa') AND o.created_at >= ? AND o.created_at <= ?${f.sql}`).all(since, until, ...f.args)) {
+      if (have.has(o.marketplace + '|' + o.order_number) || have.has(o.marketplace + '|' + o.external_id)) continue;
+      const x = more.get(o.id) || {};
+      let m = {}; try { m = JSON.parse(x.meta || '{}'); } catch { /* sin datos */ }
       const cancelled = o.state === 'cancelled' || m.status === 'cancelled' || Boolean(m.cancelled) || Boolean(m.order_cancelled);
       // todo lo que salió de la bodega y cuya venta ya no está registrada (cancelada o devuelta después); solo donde el número de venta calza seguro
       if (!wentOut(o.state, m) || m.logistic === 'fulfillment') continue;
+      if ((m.sale_ids || []).some(id => have.has(o.marketplace + '|' + String(id)))) continue; // la venta sigue registrada: ya está contada
       const when = toIso(o.sold_at) || (o.created_at ? o.created_at.replace(' ', 'T') + 'Z' : null); if (!when) continue;
       const day = localDay(new Date(when)); if (day < from || day > to) continue;
-      const ids = [...new Set([o.order_number, o.external_id, ...(m.sale_ids || [])].filter(Boolean).map(String))];
-      if (ids.some(id => have.has(o.marketplace + '|' + id))) continue; // la venta sigue registrada: ya está contada
-      let items = []; try { items = JSON.parse(itemsOf.get(o.id)?.items || '[]'); } catch { /* sin productos */ }
+      let items = []; try { items = JSON.parse(x.items || '[]'); } catch { /* sin productos */ }
       items.forEach((it, k) => { if (!it) return; let fm = null; try { fm = it.pub_id ? fam.get(o.marketplace, String(it.pub_id)) : null; } catch { /* sin familias */ }
         out.push({ marketplace: o.marketplace, order_id: 'C' + o.id, line: k, seller_id: o.seller_id, day, sku: it.sku || '', pub_id: it.pub_id || '', name: it.name || '', variant: it.variant || '', qty: Number(it.qty || 1) || 1, amount: 0, seller: o.seller, family: fm ? fm.family : null, family_id: fm ? fm.family_id : null, up_id: fm ? fm.up_id : null, sale_pack: null, kept: cancelled ? 'cancelada' : 'devuelta' }); });
     }
   } catch (e) { console.warn('[fulfillment] ya despachadas sin venta:', e.message); }
-  keptCache.set(ck, { at: Date.now(), rows: out }); if (keptCache.size > 40) keptCache.delete(keptCache.keys().next().value);
+  keptCache.set(ck, { at: Date.now(), rows: out }); if (keptCache.size > 60) keptCache.delete(keptCache.keys().next().value);
   return out.map(r => ({ ...r }));
 }
+const handledCache = new Map();
 function handledMl(sellerId, from) {
+  const hk = JSON.stringify([sellerId, from]), hh = handledCache.get(hk);
+  if (hh && Date.now() - hh.at < 120e3) return hh.v;
+  const v = handledMl0(sellerId, from);
+  handledCache.set(hk, { at: Date.now(), v }); if (handledCache.size > 40) handledCache.delete(handledCache.keys().next().value);
+  return v;
+}
+function handledMl0(sellerId, from) {
   const f = sidF(sellerId, 'seller_id');
   const since = new Date(new Date(from + 'T12:00:00Z').getTime() - 15 * 864e5).toISOString().slice(0, 19).replace('T', ' ');
   const ids = new Set();
-  for (const r of db.prepare(`SELECT meta, state, order_number FROM orders WHERE marketplace='ml' AND created_at >= ?${f.sql}`).all(since, ...f.args)) {
-    if (r.state === 'cancelled') { let m0 = {}; try { m0 = JSON.parse(r.meta || '{}'); } catch { /* sin datos */ } if (!wentOut(r.state, m0)) continue; } // cancelada antes de salir: no se cuenta; si ya había salido, sí
+  // solo se saca de cada pedido lo que hace falta (los números de venta); el detalle completo se lee nada más en los cancelados
+  for (const r of db.prepare(`SELECT state, order_number, CASE WHEN json_valid(meta) THEN json_extract(meta,'$.sale_ids') END sids, CASE WHEN state='cancelled' THEN meta END cmeta FROM orders WHERE marketplace='ml' AND created_at >= ?${f.sql}`).all(since, ...f.args)) {
+    if (r.state === 'cancelled') { let m0 = {}; try { m0 = JSON.parse(r.cmeta || '{}'); } catch { /* sin datos */ } if (!wentOut(r.state, m0)) continue; } // cancelada antes de salir: no se cuenta; si ya había salido, sí
     if (r.order_number) ids.add(String(r.order_number)); // número de venta o de carrito (etiquetas antiguas no guardan sale_ids)
-    try { for (const x of JSON.parse(r.meta || '{}').sale_ids || []) ids.add(String(x)); } catch { /* sin datos */ }
+    if (r.sids) { try { for (const x of JSON.parse(r.sids) || []) ids.add(String(x)); } catch { /* sin datos */ } }
   }
   const first = db.prepare(`SELECT MIN(created_at) d FROM orders WHERE marketplace='ml'${f.sql}`).get(...f.args)?.d || null;
   return { ids, since: first ? localDay(new Date(first.replace(' ', 'T') + 'Z')) : null };
